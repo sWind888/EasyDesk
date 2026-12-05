@@ -17,72 +17,88 @@ const TRAY_ICON_ID: u32 = 1;
 const TRAY_CLASS: PCWSTR = w!("EasyDesk.TrayWindow");
 
 static mut FORWARD_DOCK_HWND: isize = 0;
+static mut TASKBAR_CREATED_MSG: u32 = 0;
+static mut TRAY_ICON_HANDLE: isize = 0;
 
 pub struct TrayIcon {
     tray_hwnd: HWND,
     hicon: Option<HICON>,
     owns_icon: bool,
     added: bool,
-    _taskbar_created_msg: u32,
 }
 
 impl TrayIcon {
     pub fn create(dock_hwnd: HWND) -> Self {
         let tray_hwnd = unsafe { create_tray_message_window(dock_hwnd) }.unwrap_or(dock_hwnd);
 
-        let (hicon, owns_icon) = match create_easydesk_tray_icon() {
-            Some(icon) => (Some(icon), true),
-            None => (unsafe { LoadIconW(None, IDI_APPLICATION).ok() }, false),
+        let (hicon, owns_icon) = unsafe {
+            if let Ok(inst) = GetModuleHandleW(None)
+                && let Ok(embedded) = LoadIconW(Some(inst.into()), PCWSTR(1 as *const u16))
+            {
+                (Some(embedded), false)
+            } else {
+                match create_easydesk_tray_icon() {
+                    Some(icon) => (Some(icon), true),
+                    None => (LoadIconW(None, IDI_APPLICATION).ok(), false),
+                }
+            }
         };
 
-        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        unsafe {
+            TASKBAR_CREATED_MSG = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TRAY_ICON_HANDLE = hicon.map(|h| h.0 as isize).unwrap_or(0);
+        }
         let mut tray = Self {
             tray_hwnd,
             hicon,
             owns_icon,
             added: false,
-            _taskbar_created_msg: taskbar_created_msg,
         };
         tray.add_to_tray();
         tray
     }
 
     pub fn add_to_tray(&mut self) {
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.tray_hwnd,
-            uID: TRAY_ICON_ID,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_APP_TRAY,
-            hIcon: self.hicon.unwrap_or_default(),
-            ..Default::default()
-        };
+        self.added = register_tray_icon(self.tray_hwnd, self.hicon.unwrap_or_default());
+    }
+}
 
-        let tip = "EasyDesk Dock";
-        for (dst, ch) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
-            *dst = ch;
-        }
+fn register_tray_icon(tray_hwnd: HWND, hicon: HICON) -> bool {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: tray_hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: hicon,
+        ..Default::default()
+    };
 
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
-            if !self.added {
-                nid.cbSize = 952;
-                self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
-            }
-            if self.added {
-                let ver = NOTIFYICONDATAW {
-                    cbSize: nid.cbSize,
-                    hWnd: self.tray_hwnd,
-                    uID: TRAY_ICON_ID,
-                    Anonymous: windows::Win32::UI::Shell::NOTIFYICONDATAW_0 {
-                        uVersion: NOTIFYICON_VERSION,
-                    },
-                    ..Default::default()
-                };
-                let _ = Shell_NotifyIconW(NIM_SETVERSION, &ver);
-            }
+    let tip = "EasyDesk Dock";
+    for (dst, ch) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *dst = ch;
+    }
+
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let mut added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        if !added {
+            nid.cbSize = 952;
+            added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
         }
+        if added {
+            let ver = NOTIFYICONDATAW {
+                cbSize: nid.cbSize,
+                hWnd: tray_hwnd,
+                uID: TRAY_ICON_ID,
+                Anonymous: windows::Win32::UI::Shell::NOTIFYICONDATAW_0 {
+                    uVersion: NOTIFYICON_VERSION,
+                },
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &ver);
+        }
+        added
     }
 }
 
@@ -160,7 +176,13 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         return LRESULT(0);
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    unsafe {
+        if TASKBAR_CREATED_MSG != 0 && msg == TASKBAR_CREATED_MSG && TRAY_ICON_HANDLE != 0 {
+            let _ = register_tray_icon(hwnd, HICON(TRAY_ICON_HANDLE as *mut _));
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
 }
 
 /// 绘制一个高对比度的 32x32 蓝白圆角方形托盘图标，避免在深色/浅色任务栏上看不清。

@@ -1,35 +1,34 @@
-use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
     D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext,
-    ID2D1Factory1, ID2D1RenderTarget,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows_numerics::Vector2;
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISurface, IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISurface, IDXGISwapChain1,
 };
+use windows::Win32::Foundation::HWND;
 use windows::core::{IUnknown, Interface, Result};
 
-use crate::dock::{DockItem, DockMetrics};
-use crate::platform::icons::extract_exe_icon;
+use crate::config::{GlassTheme, IconTileStyle};
+use crate::dock::{DockItem, DockLayout, DockMetrics};
+use crate::platform::icons::IconCache;
+
+mod liquid_glass;
+use liquid_glass::LiquidGlass;
 
 /// D3D11 + Direct2D 透明前景渲染器（通过 CompositionSurface 挂载到 Windows.UI.Composition）。
 pub struct DockRenderer {
@@ -39,38 +38,32 @@ pub struct DockRenderer {
     _d2d_device: ID2D1Device,
     d2d_context: ID2D1DeviceContext,
     target_bitmap: Option<ID2D1Bitmap1>,
-    icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
-    width: u32,
+    glass_target: Option<ID3D11RenderTargetView>,
+    liquid_glass: Option<LiquidGlass>,
+    tile_shadow_brush: ID2D1SolidColorBrush,
+    icon_cache: IconCache,
+    buffer_width: u32,
     height: u32,
     dpi: u32,
     metrics: DockMetrics,
 }
 
 impl DockRenderer {
-    pub fn new(width: u32, height: u32, dpi: u32, metrics: DockMetrics) -> Result<Self> {
+    pub fn new(
+        width: u32,
+        height: u32,
+        dpi: u32,
+        metrics: DockMetrics,
+    ) -> Result<Self> {
         unsafe {
-            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-            let mut d3d_device = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                None,
-            )?;
-            let d3d_device = d3d_device.expect("D3D11CreateDevice succeeded without device");
-            let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-
-            let d2d_factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+            let gpu = crate::platform::gpu_shared::shared_gpu()?;
+            let d3d_device = gpu.d3d_device;
+            let dxgi_device = gpu.dxgi_device;
+            let d2d_factory = gpu.d2d_factory;
+            let d2d_device = gpu.d2d_device;
             let d2d_context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
 
-            let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()?;
+            let dxgi_factory = gpu.dxgi_factory;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width.max(1),
                 Height: height.max(1),
@@ -90,6 +83,16 @@ impl DockRenderer {
             let swap_chain =
                 dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &desc, None)?;
 
+            let tile_shadow_brush = d2d_context.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.12,
+                },
+                None,
+            )?;
+
             let mut renderer = Self {
                 _d3d_device: d3d_device,
                 swap_chain,
@@ -97,8 +100,11 @@ impl DockRenderer {
                 _d2d_device: d2d_device,
                 d2d_context,
                 target_bitmap: None,
-                icon_cache: HashMap::new(),
-                width: width.max(1),
+                glass_target: None,
+                liquid_glass: None,
+                tile_shadow_brush,
+                icon_cache: IconCache::new(),
+                buffer_width: desc.Width,
                 height: height.max(1),
                 dpi,
                 metrics,
@@ -116,31 +122,53 @@ impl DockRenderer {
         self.metrics = metrics;
     }
 
-    pub fn resize(&mut self, width: u32, height: u32, dpi: u32) -> Result<()> {
-        let width = width.max(1);
-        let height = height.max(1);
-        self.dpi = dpi;
-        if self.width == width && self.height == height {
-            unsafe {
-                self.d2d_context.SetDpi(dpi as f32, dpi as f32);
-            }
-            return Ok(());
+    pub fn start_liquid_glass(&mut self, hwnd: HWND, top: i32) -> Result<()> {
+        if self.liquid_glass.is_none() {
+            self.liquid_glass = Some(LiquidGlass::new(&self._d3d_device)?);
         }
+        if let Some(glass) = &mut self.liquid_glass {
+            glass.start(&self._d3d_device, hwnd, top)?;
+        }
+        Ok(())
+    }
 
-        unsafe {
-            self.d2d_context.SetTarget(None);
-            self.target_bitmap = None;
-            self.swap_chain.ResizeBuffers(
-                2,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                Default::default(),
-            )?;
+    pub fn stop_liquid_glass(&mut self) {
+        if let Some(glass) = &mut self.liquid_glass {
+            glass.stop();
         }
-        self.width = width;
-        self.height = height;
-        self.bind_swap_chain_target()?;
+    }
+
+    pub fn update_liquid_glass(&mut self) -> Option<bool> {
+        self.liquid_glass.as_mut()?.update()
+    }
+
+    pub fn invalidate_icon(&mut self, exe_key: &str) {
+        self.icon_cache.invalidate(exe_key);
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32, dpi: u32) -> Result<()> {
+        let buffer_width = width.max(1);
+        let height = height.max(1);
+        unsafe {
+            if self.buffer_width != buffer_width || self.height != height {
+                self.d2d_context.SetTarget(None);
+                self.target_bitmap = None;
+                self.glass_target = None;
+                if let Err(err) = self.swap_chain.ResizeBuffers(
+                    2, buffer_width, height, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default(),
+                ) {
+                    self.bind_swap_chain_target()?;
+                    return Err(err);
+                }
+                self.buffer_width = buffer_width;
+                self.height = height;
+                self.bind_swap_chain_target()?;
+            }
+            if self.dpi != dpi {
+                self.d2d_context.SetDpi(dpi as f32, dpi as f32);
+                self.dpi = dpi;
+            }
+        }
         Ok(())
     }
 
@@ -163,91 +191,104 @@ impl DockRenderer {
             self.d2d_context.SetTarget(&bitmap);
             self.d2d_context.SetDpi(self.dpi as f32, self.dpi as f32);
             self.target_bitmap = Some(bitmap);
+            let texture: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+            self._d3d_device.CreateRenderTargetView(&texture, None, Some(&mut self.glass_target))?;
             Ok(())
         }
     }
 
-    fn get_or_load_icon(&mut self, exe_key: &str, exe_path: &str) -> Option<&ID2D1Bitmap1> {
-        if !self.icon_cache.contains_key(exe_key) {
-            let bitmap = extract_exe_icon(exe_path).and_then(|icon| unsafe {
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                self.d2d_context
-                    .CreateBitmap(
-                        D2D_SIZE_U {
-                            width: icon.width,
-                            height: icon.height,
-                        },
-                        Some(icon.bgra_premultiplied.as_ptr() as *const _),
-                        icon.width * 4,
-                        &props,
-                    )
-                    .ok()
-            });
-            self.icon_cache.insert(exe_key.to_string(), bitmap);
-        }
-        self.icon_cache.get(exe_key).and_then(|opt| opt.as_ref())
+    pub fn request_icons(&mut self, hwnd: HWND, items: &[DockItem]) {
+        self.icon_cache.request(
+            hwnd,
+            items.iter().filter(|item| !item.is_drawer)
+                .map(|item| (item.exe_key.as_str(), item.exe_path.as_str())),
+        );
     }
 
-    pub fn render(&mut self, items: &[DockItem]) -> Result<()> {
-        // 先确保所有需要绘制的图标已缓存
-        for item in items {
-            let _ = self.get_or_load_icon(&item.exe_key, &item.exe_path);
-        }
+    pub fn render(
+        &mut self,
+        items: &[DockItem],
+        layout: &DockLayout,
+        theme: GlassTheme,
+        tile_style: IconTileStyle,
+        dragging_idx: Option<usize>,
+    ) -> Result<()> {
+        self.icon_cache.upload_ready(&self.d2d_context);
+        let _ = self.update_liquid_glass();
+        let glass_drawn = self.liquid_glass.as_ref()
+            .zip(self.glass_target.as_ref())
+            .is_some_and(|(glass, target)| glass.draw(target, self.metrics.corner_radius_dip, self.dpi));
 
         unsafe {
             let scale = self.dpi as f32 / 96.0;
-            let dip_w = self.width as f32 / scale;
             let dip_h = self.height as f32 / scale;
 
             self.d2d_context.BeginDraw();
-            self.d2d_context.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
+            if !glass_drawn {
+                self.d2d_context.Clear(Some(&D2D1_COLOR_F::default()));
+            }
 
-            // 绘制各应用图标与运行状态指示点（含 Hover 弹簧放大与微上浮）
-            let pinned_count = items.iter().filter(|i| i.is_pinned).count();
-            let total_count = items.len();
+            let is_dark = theme.is_dark();
+
+            // 绘制各应用图标与运行状态指示点（含 Hover 弹簧放大、邻居推开、点击微缩与启动弹跳）
             let base_icon_size = self.metrics.icon_size_dip;
             let base_icon_y = ((dip_h - base_icon_size) * 0.5) - 3.5;
+            let top_padding = 2.0;
+            let icon_bottom = dip_h - 13.0;
 
             let dot_brush_running = self.d2d_context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.18,
-                    g: 0.18,
-                    b: 0.22,
-                    a: 0.65,
+                &if is_dark {
+                    D2D1_COLOR_F {
+                        r: 0.92,
+                        g: 0.92,
+                        b: 0.96,
+                        a: 0.72,
+                    }
+                } else {
+                    D2D1_COLOR_F {
+                        r: 0.18,
+                        g: 0.18,
+                        b: 0.22,
+                        a: 0.65,
+                    }
                 },
                 None,
             )?;
             let dot_brush_active = self.d2d_context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.05,
-                    g: 0.45,
-                    b: 0.95,
-                    a: 0.95,
+                &if is_dark {
+                    D2D1_COLOR_F {
+                        r: 0.25,
+                        g: 0.62,
+                        b: 1.0,
+                        a: 0.98,
+                    }
+                } else {
+                    D2D1_COLOR_F {
+                        r: 0.05,
+                        g: 0.45,
+                        b: 0.95,
+                        a: 0.95,
+                    }
                 },
                 None,
             )?;
 
-            if let Some(div_x) = self.metrics.divider_x_dip(dip_w, pinned_count, total_count) {
+            if let Some(div_x) = layout.divider_x_dip {
                 let divider_brush = self.d2d_context.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.15,
-                        g: 0.15,
-                        b: 0.18,
-                        a: 0.28,
+                    &if is_dark {
+                        D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.24,
+                        }
+                    } else {
+                        D2D1_COLOR_F {
+                            r: 0.15,
+                            g: 0.15,
+                            b: 0.18,
+                            a: 0.28,
+                        }
                     },
                     None,
                 )?;
@@ -268,87 +309,48 @@ impl DockRenderer {
                     .FillRoundedRectangle(&div_rect, &divider_brush);
             }
 
-            let shadow_outer_brush = self.d2d_context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.07,
-                },
-                None,
-            )?;
-            let shadow_inner_brush = self.d2d_context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.14,
-                },
-                None,
-            )?;
             let tile_rim_brush = self.d2d_context.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 1.0,
                     g: 1.0,
                     b: 1.0,
-                    a: 0.88,
+                    a: if is_dark { 0.16 } else { 0.35 },
                 },
                 None,
             )?;
-            let gradient_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.96,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: 0.91,
-                        g: 0.92,
-                        b: 0.95,
-                        a: 0.92,
-                    },
-                },
-            ];
-            let stop_collection = ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.d2d_context,
-                &gradient_stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
 
-            for (idx, item) in items.iter().enumerate() {
-                let s = item.scale.value;
-                let tile_size = base_icon_size * s;
-                let lift_y = (s - 1.0) * 14.0;
+            // 先绘制普通图标，最后绘制正在拖拽的图标（置顶悬浮），位置使用弹簧插值 pos_x
+            let mut draw_order: Vec<usize> = (0..items.len())
+                .filter(|&i| dragging_idx != Some(i))
+                .collect();
+            if let Some(di) = dragging_idx
+                && di < items.len()
+            {
+                draw_order.push(di);
+            }
+
+            for idx in draw_order {
+                let item = &items[idx];
+                let s = item.effective_scale();
+                let hover_lift = (item.scale.value - 1.0).max(0.0) * 14.0;
+                let desired_lift = hover_lift - item.bounce_offset_dip();
+                let tile_size = (base_icon_size * s).min(icon_bottom - top_padding);
                 let tile_radius = tile_size * 0.225;
 
-                let slot_center_x =
-                    self.metrics
-                        .slot_center_x_dip(idx, dip_w, pinned_count, total_count);
+                let slot_center_x = item
+                    .pos_x
+                    .map(|p| p.value)
+                    .unwrap_or_else(|| layout.centers_dip.get(idx).copied().unwrap_or(0.0));
                 let tile_left = slot_center_x - tile_size * 0.5;
-                let tile_top = base_icon_y - (tile_size - base_icon_size) * 0.5 - lift_y;
+                let rest_top = (base_icon_y - (tile_size - base_icon_size) * 0.5)
+                    .max(top_padding)
+                    .min(icon_bottom - tile_size);
+                let lift_space = rest_top - top_padding;
+                // Ease into the remaining headroom so hover and launch bounce stay inside the glass.
+                let lift = lift_space * desired_lift / (lift_space + desired_lift).max(f32::EPSILON);
+                let tile_top = rest_top - lift;
                 let tile_right = tile_left + tile_size;
                 let tile_bottom = tile_top + tile_size;
-
-                // 1. 柔和双层投影，让圆角方块图标浮于毛玻璃之上
-                let outer_shadow = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: tile_left - 0.5,
-                        top: tile_top + 2.5 * s,
-                        right: tile_right + 0.5,
-                        bottom: tile_bottom + 3.5 * s,
-                    },
-                    radiusX: tile_radius + 0.5,
-                    radiusY: tile_radius + 0.5,
-                };
-                self.d2d_context
-                    .FillRoundedRectangle(&outer_shadow, &shadow_outer_brush);
 
                 let inner_shadow = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -361,9 +363,33 @@ impl DockRenderer {
                     radiusY: tile_radius,
                 };
                 self.d2d_context
-                    .FillRoundedRectangle(&inner_shadow, &shadow_inner_brush);
+                    .FillRoundedRectangle(&inner_shadow, &self.tile_shadow_brush);
 
-                // 2. 手机 App 风格统一圆角正方形（Squircle 比例）渐变底板
+                // 图标底板保留用户选择的配色。
+                let accent = if item.is_drawer {
+                    Some((92, 118, 178))
+                } else {
+                    self.icon_cache
+                        .get(&item.exe_key)
+                        .and_then(|c| c.accent_rgb)
+                };
+                let (top_col, bot_col) = tile_gradient_colors(tile_style, is_dark, accent);
+                let gradient_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: top_col,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: bot_col,
+                    },
+                ];
+                let stop_collection = ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.d2d_context,
+                    &gradient_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
                 let tile_brush = self.d2d_context.CreateLinearGradientBrush(
                     &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                         startPoint: Vector2 {
@@ -405,8 +431,8 @@ impl DockRenderer {
                 self.d2d_context
                     .DrawRoundedRectangle(&rim_rect, &tile_rim_brush, 0.8, None);
 
-                // 3. 应用原始图标居中内嵌于圆角方块内（保留 16% 内边距）
-                let inner_size = tile_size * 0.68;
+                // 让原始图标占据更多底板面积。
+                let inner_size = tile_size * if item.is_drawer { 0.62 } else { 0.76 };
                 let inner_left = slot_center_x - inner_size * 0.5;
                 let inner_top = tile_top + (tile_size - inner_size) * 0.5;
                 let dest = D2D_RECT_F {
@@ -416,9 +442,56 @@ impl DockRenderer {
                     bottom: inner_top + inner_size,
                 };
 
-                if let Some(Some(bitmap)) = self.icon_cache.get(&item.exe_key) {
+                if item.is_drawer {
+                    let use_light_glyph = match tile_style {
+                        IconTileStyle::PearlWhite => false,
+                        IconTileStyle::DarkSlate => true,
+                        IconTileStyle::AutoAccent => is_dark,
+                    };
+                    let dot_brush = self.d2d_context.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: if use_light_glyph {
+                                1.0
+                            } else {
+                                0.22
+                            },
+                            g: if use_light_glyph {
+                                1.0
+                            } else {
+                                0.24
+                            },
+                            b: if use_light_glyph {
+                                1.0
+                            } else {
+                                0.30
+                            },
+                            a: 0.92,
+                        },
+                        None,
+                    )?;
+                    let cell = inner_size * 0.24;
+                    let gap = (inner_size - cell * 3.0) * 0.5;
+                    let rad = cell * 0.28;
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            let x = inner_left + (col as f32) * (cell + gap);
+                            let y = inner_top + (row as f32) * (cell + gap);
+                            let r = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: x,
+                                    top: y,
+                                    right: x + cell,
+                                    bottom: y + cell,
+                                },
+                                radiusX: rad,
+                                radiusY: rad,
+                            };
+                            self.d2d_context.FillRoundedRectangle(&r, &dot_brush);
+                        }
+                    }
+                } else if let Some(cached) = self.icon_cache.get(&item.exe_key) {
                     self.d2d_context.DrawBitmap(
-                        bitmap,
+                        &cached.bitmap,
                         Some(&dest),
                         1.0,
                         D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -450,34 +523,81 @@ impl DockRenderer {
                 }
             }
 
-            // 1px 玻璃内高光描边（与 CompositionRoundedRectangleGeometry 圆角严丝合缝）
-            let border_brush = self.d2d_context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.55,
-                },
-                None,
-            )?;
-
-            let inset = 0.5;
-            let rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: inset,
-                    top: inset,
-                    right: (dip_w - inset).max(inset),
-                    bottom: (dip_h - inset).max(inset),
-                },
-                radiusX: self.metrics.corner_radius_dip,
-                radiusY: self.metrics.corner_radius_dip,
-            };
-            self.d2d_context
-                .DrawRoundedRectangle(&rect, &border_brush, 1.0, None);
-
             self.d2d_context.EndDraw(None, None)?;
             self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
             Ok(())
         }
+    }
+}
+
+
+
+fn tile_gradient_colors(
+    style: IconTileStyle,
+    is_dark_glass: bool,
+    accent: Option<(u8, u8, u8)>,
+) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+    match style {
+        IconTileStyle::PearlWhite => (
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.96,
+            },
+            D2D1_COLOR_F {
+                r: 0.91,
+                g: 0.92,
+                b: 0.95,
+                a: 0.92,
+            },
+        ),
+        IconTileStyle::DarkSlate => (
+            D2D1_COLOR_F {
+                r: 0.24,
+                g: 0.25,
+                b: 0.29,
+                a: 0.94,
+            },
+            D2D1_COLOR_F {
+                r: 0.15,
+                g: 0.16,
+                b: 0.19,
+                a: 0.92,
+            },
+        ),
+        IconTileStyle::AutoAccent => match accent {
+            Some((r, g, b)) => {
+                let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+                let (top, bottom, top_alpha, bottom_alpha) = if is_dark_glass {
+                    (0.23, 0.16, 0.76, 0.68)
+                } else {
+                    (0.88, 0.77, 0.72, 0.64)
+                };
+                (
+                    D2D1_COLOR_F {
+                        r: top + r * 0.10,
+                        g: top + g * 0.10,
+                        b: top + b * 0.10,
+                        a: top_alpha,
+                    },
+                    D2D1_COLOR_F {
+                        r: bottom + r * 0.12,
+                        g: bottom + g * 0.12,
+                        b: bottom + b * 0.12,
+                        a: bottom_alpha,
+                    },
+                )
+            }
+            None => tile_gradient_colors(
+                if is_dark_glass {
+                    IconTileStyle::DarkSlate
+                } else {
+                    IconTileStyle::PearlWhite
+                },
+                is_dark_glass,
+                None,
+            ),
+        },
     }
 }

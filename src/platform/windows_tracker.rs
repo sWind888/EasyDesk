@@ -3,16 +3,20 @@ use std::ffi::c_void;
 use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_FOREGROUND, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -23,7 +27,7 @@ pub struct RunningApp {
     pub exe_key: String,
     pub exe_path: String,
     pub display_name: String,
-    pub hwnds: Vec<isize>,
+    pub windows: Vec<(isize, String)>,
     pub is_active: bool,
 }
 
@@ -143,8 +147,9 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
 
         let is_active = hwnd_val == ctx.foreground_hwnd;
+        let win_title = get_window_title(hwnd);
         if let Some(existing) = ctx.apps.get_mut(&exe_key) {
-            existing.hwnds.push(hwnd_val);
+            existing.windows.push((hwnd_val, win_title));
             existing.is_active |= is_active;
         } else {
             let display_name = friendly_name_from_exe(&exe_path, hwnd);
@@ -155,7 +160,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
                     exe_key,
                     exe_path,
                     display_name,
-                    hwnds: vec![hwnd_val],
+                    windows: vec![(hwnd_val, win_title)],
                     is_active,
                 },
             );
@@ -215,15 +220,201 @@ unsafe fn get_window_exe_path(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn friendly_name_from_exe(exe_path: &str, hwnd: HWND) -> String {
-    let stem = Path::new(exe_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    if !stem.is_empty() {
-        return stem.to_string();
+fn friendly_name_from_exe(exe_path: &str, _hwnd: HWND) -> String {
+    crate::platform::app_info::get_friendly_app_name(exe_path)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OcclusionState {
+    pub is_fullscreen: bool,
+}
+
+/// 检测当前前台窗口是否处于全屏状态。
+pub fn inspect_foreground_occlusion(dock_hwnd: HWND, _dock_rest_rect: RECT) -> OcclusionState {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid()
+            || fg == dock_hwnd
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+        {
+            return OcclusionState::default();
+        }
+
+        let class_name = get_window_class(fg);
+        if matches!(
+            class_name.as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "TaskListThumbnailWnd"
+                | "XamlExplorerHostWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "NotifyIconOverflowWindow"
+                | "Xaml_WindowedPopupClass"
+                | "Windows.UI.Core.CoreWindow"
+                | "Progman"
+                | "WorkerW"
+                | "EasyDesk.DockWindow"
+                | "EasyDesk.SettingsWindow"
+                | "EasyDeskAppDrawer"
+                | "EasyDeskAppPicker"
+        ) {
+            return OcclusionState::default();
+        }
+        // 其余来自 explorer.exe 的非文件资源管理器窗口（如任务栏多窗口缩略图 XAML 宿主）绝不误判为全屏应用
+        if class_name != "CabinetWClass"
+            && class_name != "ExploreWClass"
+            && get_window_exe_path(fg).is_some_and(|p| {
+                Path::new(&p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+            })
+        {
+            return OcclusionState::default();
+        }
+
+        let mut fg_rect = RECT::default();
+        if GetWindowRect(fg, &mut fg_rect).is_err() {
+            return OcclusionState::default();
+        }
+
+        let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let is_maximized = IsZoomed(fg).as_bool();
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        let is_fullscreen = if !is_maximized && !has_caption && GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            let mr = mi.rcMonitor;
+            fg_rect.left <= mr.left
+                && fg_rect.top <= mr.top
+                && fg_rect.right >= mr.right
+                && fg_rect.bottom >= mr.bottom
+        } else {
+            false
+        };
+
+        OcclusionState { is_fullscreen }
     }
-    unsafe { get_window_title(hwnd) }
+}
+
+struct VisibleAppCheck {
+    self_hwnd: isize,
+    found: bool,
+}
+
+/// 检测桌面上是否存在任意未最小化的可见普通应用窗口（用于在纯桌面无窗口时自动显示 Dock）。
+pub fn has_any_visible_app_window(dock_hwnd: HWND) -> bool {
+    let mut ctx = VisibleAppCheck {
+        self_hwnd: dock_hwnd.0 as isize,
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(check_visible_app_proc),
+            LPARAM(&mut ctx as *mut VisibleAppCheck as isize),
+        );
+    }
+    ctx.found
+}
+
+unsafe extern "system" fn check_visible_app_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut VisibleAppCheck) };
+    if hwnd.0 as isize == ctx.self_hwnd {
+        return BOOL(1);
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)) != 0 {
+            return BOOL(1);
+        }
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        if (ex_style & WS_EX_APPWINDOW.0) == 0
+            && GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid())
+        {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err()
+            || (rect.right - rect.left) < 80
+            || (rect.bottom - rect.top) < 80
+            || rect.right <= 0
+            || rect.bottom <= 0
+        {
+            return BOOL(1);
+        }
+        if GetWindowTextLengthW(hwnd) <= 0 {
+            return BOOL(1);
+        }
+        let class_name = get_window_class(hwnd);
+        if class_name == "Progman"
+            || (class_name == "WorkerW" && hwnd == GetForegroundWindow())
+        {
+            // EnumWindows 按 Z-order 从顶到底遍历：若先遇到桌面窗口（如 Win+D 显示桌面），说明其下方窗口均被桌面遮挡
+            return BOOL(0);
+        }
+        if matches!(
+            class_name.as_str(),
+            "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostWindow"
+                | "Xaml_WindowedPopupClass"
+                | "EasyDesk.DockWindow"
+                | "EasyDesk.SettingsWindow"
+                | "EasyDeskAppDrawer"
+                | "EasyDeskAppPicker"
+        ) {
+            return BOOL(1);
+        }
+        if let Some(exe) = get_window_exe_path(hwnd) {
+            let file_name = Path::new(&exe)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if matches!(
+                file_name.as_str(),
+                "shellexperiencehost.exe"
+                    | "startmenuexperiencehost.exe"
+                    | "searchhost.exe"
+                    | "textinputhost.exe"
+                    | "lockapp.exe"
+                    | "applicationframehost.exe"
+            ) {
+                return BOOL(1);
+            }
+            if file_name == "explorer.exe"
+                && class_name != "CabinetWClass"
+                && class_name != "ExploreWClass"
+            {
+                return BOOL(1);
+            }
+        }
+        ctx.found = true;
+        BOOL(0)
+    }
 }
 
 /// 全局 WinEvent 监听，应用启动、关闭、前台切换时主动通知 Dock 窗口刷新。
